@@ -571,3 +571,45 @@ class TestCreatedTimestampSharedAcrossChunks:
         assert mocked_time.call_count == 1
         for chunk in chunks:
             assert json.loads(chunk[len("data: ") :])["created"] == 100
+
+
+_INTERNAL_DETAIL = "db password is hunter2"
+
+
+def _failing_chunks():
+    yield "partial "
+    raise RuntimeError(_INTERNAL_DETAIL)
+
+
+async def _failing_chunks_async():
+    yield "partial "
+    raise RuntimeError(_INTERNAL_DETAIL)
+
+
+@pytest.mark.unit
+class TestStreamingFailure:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("use_async", [False, True])
+    async def test_mid_stream_error_ends_with_sanitized_error_frame(self, use_async, caplog):
+        if use_async:
+            response = create_async_streaming_response(_failing_chunks_async(), "resp-1", "m")
+        else:
+            response = create_sync_streaming_response(_failing_chunks(), "resp-1", "m")
+
+        chunks = [chunk async for chunk in response.body_iterator]
+
+        assert len(chunks) == 2
+        assert json.loads(chunks[0].removeprefix("data: "))["choices"][0]["delta"]["content"] == "partial "
+        error = json.loads(chunks[1].removeprefix("data: "))
+        assert error == {
+            "error": {
+                "message": "The server had an error while processing your request.",
+                "type": "server_error",
+                "code": "server_error",
+            }
+        }
+        # No stop sentinel after a failure, and no exception detail sent to the client.
+        assert not any('"finish_reason": "stop"' in c or '"finish_reason":"stop"' in c for c in chunks)
+        assert "hunter2" not in "".join(chunks)
+        assert "RuntimeError" not in "".join(chunks)
+        assert "hunter2" in caplog.text

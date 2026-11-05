@@ -17,6 +17,11 @@ class OpenAIBaseModel(BaseModel):
     model_config = ConfigDict(extra="allow")
 
 
+# Sent to streaming clients when the generator raises; the original exception
+# is logged server-side only.
+STREAM_ERROR_MESSAGE = "The server had an error while processing your request."
+
+
 def default_chunk_mapper(chunk: Any) -> str:
     """
     Default chunk-to-string mapper.

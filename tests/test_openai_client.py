@@ -6,7 +6,7 @@ import pytest
 from fastapi import FastAPI
 from haystack.dataclasses import ReasoningContent, StreamingChunk
 from httpx import ASGITransport
-from openai import AsyncOpenAI
+from openai import APIError, AsyncOpenAI
 
 from fastapi_openai_compat import CompletionResult, create_openai_router
 
@@ -22,9 +22,15 @@ class StatusEvent:
 
 def _build_app() -> FastAPI:  # noqa: C901
     def list_models() -> list[str]:
-        return ["echo-pipeline", "streaming-pipeline", "event-streaming-pipeline", "reasoning-pipeline"]
+        return [
+            "echo-pipeline",
+            "streaming-pipeline",
+            "event-streaming-pipeline",
+            "reasoning-pipeline",
+            "failing-pipeline",
+        ]
 
-    def run_completion(model: str, messages: list[dict], body: dict) -> CompletionResult:
+    def run_completion(model: str, messages: list[dict], body: dict) -> CompletionResult:  # noqa: C901
         last = messages[-1]["content"] if messages else ""
         if model == "streaming-pipeline":
 
@@ -49,6 +55,14 @@ def _build_app() -> FastAPI:  # noqa: C901
                 yield StreamingChunk(content="the answer", index=0)
 
             return _gen_reasoning()
+        if model == "failing-pipeline":
+
+            def _gen_failing() -> Generator[str, None, None]:
+                yield "partial "
+                detail = "upstream timeout"
+                raise RuntimeError(detail)
+
+            return _gen_failing()
         return f"Echo: {last}"
 
     app = FastAPI()
@@ -280,3 +294,25 @@ async def test_openai_sdk_streaming_with_reasoning_does_not_break(openai_client)
 
     assert contents == ["the answer"]
     assert "stop" in finish_reasons
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_openai_sdk_raises_on_mid_stream_error(openai_client):
+    stream = await openai_client.chat.completions.create(
+        model="failing-pipeline",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+    )
+
+    contents: list[str] = []
+    with pytest.raises(APIError) as exc_info:
+        # A loop, not a comprehension: the chunks read before the error must be kept.
+        async for chunk in stream:
+            if chunk.choices:
+                contents.append(chunk.choices[0].delta.content)  # noqa: PERF401
+
+    # The chunks before the failure arrive; the error frame surfaces as an error, not a chunk.
+    assert contents == ["partial "]
+    assert exc_info.value.message == "The server had an error while processing your request."
+    assert "upstream timeout" not in str(exc_info.value)

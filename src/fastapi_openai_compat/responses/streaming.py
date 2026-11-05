@@ -1,6 +1,7 @@
 """Responses API streaming helpers."""
 
 import json
+import logging
 import time
 import uuid
 from collections.abc import AsyncGenerator, Generator
@@ -8,8 +9,16 @@ from typing import Any
 
 from fastapi.responses import StreamingResponse
 
-from fastapi_openai_compat._shared import ChunkMapper, _extract_reasoning_text, _is_custom_event, default_chunk_mapper
+from fastapi_openai_compat._shared import (
+    STREAM_ERROR_MESSAGE,
+    ChunkMapper,
+    _extract_reasoning_text,
+    _is_custom_event,
+    default_chunk_mapper,
+)
 from fastapi_openai_compat.responses.models import Response
+
+logger = logging.getLogger(__name__)
 
 
 def format_named_sse_event(event_name: str, data_dict: dict[str, Any]) -> str:
@@ -221,6 +230,21 @@ def create_response_completed_event(response: Response) -> str:
     )
 
 
+def create_response_failed_event(response: Response, sequence_number: int) -> str:
+    """
+    Format a ``response.failed`` event.
+
+    The fields the OpenAI ``Response`` schema requires but this package's
+    ``Response`` model does not carry are filled with their defaults, so the
+    payload validates as an OpenAI SDK ``ResponseFailedEvent``.
+    """
+    payload = {"parallel_tool_calls": True, "tool_choice": "auto", "tools": [], **response.model_dump()}
+    return format_named_sse_event(
+        "response.failed",
+        {"type": "response.failed", "sequence_number": sequence_number, "response": payload},
+    )
+
+
 # ---------------------------------------------------------------------------
 # Streaming state machine
 # ---------------------------------------------------------------------------
@@ -260,7 +284,13 @@ class _ResponseStreamState:
         self._fc_name: str | None = None
         self._fc_arg_chunks: list[str] = []
         self._final_output: list[dict[str, Any]] = []
+        self._events_emitted = 0
         self.done = False
+
+    def count(self, events: list[str]) -> list[str]:
+        """Record how many events have been sent, for the failure event's ``sequence_number``."""
+        self._events_emitted += len(events)
+        return events
 
     def start(self) -> list[str]:
         """Emit ``response.created`` and ``response.in_progress``."""
@@ -327,6 +357,56 @@ class _ResponseStreamState:
         )
         events.append(create_response_completed_event(completed))
         return events
+
+    def fail(self) -> list[str]:
+        """
+        Emit ``response.failed`` after the stream raised.
+
+        Items still open are reported with status ``incomplete``; no ``.done``
+        events are sent for them, since their output did not finish.
+        """
+        output = list(self._final_output)
+        if self._reasoning_item_id is not None:
+            output.append(
+                {
+                    "id": self._reasoning_item_id,
+                    "type": "reasoning",
+                    "status": "incomplete",
+                    "summary": [{"type": "summary_text", "text": "".join(self._reasoning_parts)}],
+                }
+            )
+        if self._text_item_id is not None:
+            output.append(
+                {
+                    "id": self._text_item_id,
+                    "type": "message",
+                    "status": "incomplete",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "".join(self._text_parts), "annotations": []}],
+                }
+            )
+        if self._fc_item_id is not None:
+            output.append(
+                {
+                    "id": self._fc_item_id,
+                    "type": "function_call",
+                    "status": "incomplete",
+                    "call_id": self._fc_call_id,
+                    "name": self._fc_name or "function",
+                    "arguments": "".join(self._fc_arg_chunks),
+                }
+            )
+        failed = Response(
+            id=self._resp_id,
+            object="response",
+            created_at=self._response.created_at,
+            status="failed",
+            model=self._model_name,
+            output=output,
+            error={"code": "server_error", "message": STREAM_ERROR_MESSAGE},
+        )
+        self.done = True
+        return [create_response_failed_event(failed, sequence_number=self._events_emitted)]
 
     # -- private helpers ----------------------------------------------------
 
@@ -529,11 +609,16 @@ def create_responses_streaming_response(
 
     def stream_events() -> Generator[str, None, None]:
         state = _ResponseStreamState(resp_id, model_name, chunk_mapper)
-        yield from state.start()
-        for chunk in result:
-            yield from state.process_chunk(chunk)
-            if state.done:
-                return
+        yield from state.count(state.start())
+        try:
+            for chunk in result:
+                yield from state.count(state.process_chunk(chunk))
+                if state.done:
+                    return
+        except Exception:
+            logger.exception("Responses stream %s failed", resp_id)
+            yield from state.fail()
+            return
         yield from state.finalize()
 
     return StreamingResponse(stream_events(), media_type="text/event-stream")
@@ -549,13 +634,19 @@ def create_async_responses_streaming_response(
 
     async def stream_events_async() -> AsyncGenerator[str, None]:
         state = _ResponseStreamState(resp_id, model_name, chunk_mapper)
-        for event in state.start():
+        for event in state.count(state.start()):
             yield event
-        async for chunk in result:
-            for event in state.process_chunk(chunk):
+        try:
+            async for chunk in result:
+                for event in state.count(state.process_chunk(chunk)):
+                    yield event
+                if state.done:
+                    return
+        except Exception:
+            logger.exception("Responses stream %s failed", resp_id)
+            for event in state.fail():
                 yield event
-            if state.done:
-                return
+            return
         for event in state.finalize():
             yield event
 
@@ -576,6 +667,7 @@ __all__ = [
     "create_reasoning_summary_text_done_event",
     "create_response_completed_event",
     "create_response_created_event",
+    "create_response_failed_event",
     "create_response_in_progress_event",
     "create_responses_streaming_response",
     "format_named_sse_event",

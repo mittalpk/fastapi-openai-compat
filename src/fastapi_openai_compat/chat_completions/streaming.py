@@ -1,14 +1,23 @@
 """Chat Completions streaming helpers."""
 
 import json
+import logging
 import time
 from collections.abc import AsyncGenerator, Generator
 from typing import Any
 
 from fastapi.responses import StreamingResponse
 
-from fastapi_openai_compat._shared import ChunkMapper, _extract_reasoning_text, _is_custom_event, default_chunk_mapper
+from fastapi_openai_compat._shared import (
+    STREAM_ERROR_MESSAGE,
+    ChunkMapper,
+    _extract_reasoning_text,
+    _is_custom_event,
+    default_chunk_mapper,
+)
 from fastapi_openai_compat.chat_completions.models import ChatCompletion, Choice, Message
+
+logger = logging.getLogger(__name__)
 
 
 def event_to_sse_msg(data: dict) -> str:
@@ -37,6 +46,17 @@ def create_sse_data_msg(
         choices=[Choice(index=0, delta=Message(role="assistant", content=chunk_content), finish_reason=finish_reason)],
     )
     return f"data: {response.model_dump_json()}\n\n"
+
+
+def create_sse_error_msg() -> str:
+    """
+    Format the terminal error frame sent when a stream fails part-way.
+
+    A top-level ``error`` key, as OpenAI sends it: the OpenAI SDK raises
+    ``APIError`` on such a frame instead of treating it as a chunk.
+    """
+    error = {"message": STREAM_ERROR_MESSAGE, "type": "server_error", "code": "server_error"}
+    return f"data: {json.dumps({'error': error})}\n\n"
 
 
 def _completion_to_sse(completion: ChatCompletion) -> str:
@@ -111,6 +131,34 @@ def _tool_calls_chunk_to_sse(chunk: Any, resp_id: str, model_name: str, created:
     return f"data: {response.model_dump_json()}\n\n"
 
 
+def _chunk_to_sse(
+    chunk: Any, resp_id: str, model_name: str, created: int, chunk_mapper: ChunkMapper
+) -> tuple[str, bool, bool]:
+    """
+    Render one yielded chunk as an SSE message.
+
+    Returns the message, whether it counts as model output (so a closing
+    ``finish_reason="stop"`` is owed), and whether it carried its own finish reason.
+    """
+    if isinstance(chunk, ChatCompletion):
+        return _completion_to_sse(chunk), False, False
+    if _is_custom_event(chunk):
+        return event_to_sse_msg(chunk.to_event_dict()), False, False
+    if (reasoning_text := _extract_reasoning_text(chunk)) is not None:
+        return _reasoning_chunk_to_sse(reasoning_text, resp_id, model_name, created=created), True, False
+    finish_reason = _get_finish_reason(chunk)
+    if _has_tool_calls(chunk):
+        return _tool_calls_chunk_to_sse(chunk, resp_id, model_name, created=created), True, finish_reason is not None
+    msg = create_sse_data_msg(
+        resp_id=resp_id,
+        model_name=model_name,
+        chunk_content=chunk_mapper(chunk),
+        finish_reason=finish_reason,
+        created=created,
+    )
+    return msg, True, finish_reason is not None
+
+
 def create_sync_streaming_response(
     result: Generator[Any, None, None],
     resp_id: str,
@@ -141,31 +189,16 @@ def create_sync_streaming_response(
         created = int(time.time())
         has_non_completion_chunks = False
         has_explicit_finish = False
-        for chunk in result:
-            if isinstance(chunk, ChatCompletion):
-                yield _completion_to_sse(chunk)
-            elif _is_custom_event(chunk):
-                yield event_to_sse_msg(chunk.to_event_dict())
-            elif (reasoning_text := _extract_reasoning_text(chunk)) is not None:
-                yield _reasoning_chunk_to_sse(reasoning_text, resp_id, model_name, created=created)
-                has_non_completion_chunks = True
-            elif _has_tool_calls(chunk):
-                yield _tool_calls_chunk_to_sse(chunk, resp_id, model_name, created=created)
-                has_non_completion_chunks = True
-                if _get_finish_reason(chunk) is not None:
-                    has_explicit_finish = True
-            else:
-                finish_reason = _get_finish_reason(chunk)
-                yield create_sse_data_msg(
-                    resp_id=resp_id,
-                    model_name=model_name,
-                    chunk_content=chunk_mapper(chunk),
-                    finish_reason=finish_reason,
-                    created=created,
-                )
-                has_non_completion_chunks = True
-                if finish_reason is not None:
-                    has_explicit_finish = True
+        try:
+            for chunk in result:
+                msg, is_content, has_finish = _chunk_to_sse(chunk, resp_id, model_name, created, chunk_mapper)
+                yield msg
+                has_non_completion_chunks = has_non_completion_chunks or is_content
+                has_explicit_finish = has_explicit_finish or has_finish
+        except Exception:
+            logger.exception("Chat completion stream %s failed", resp_id)
+            yield create_sse_error_msg()
+            return
         if has_non_completion_chunks and not has_explicit_finish:
             yield create_sse_data_msg(resp_id=resp_id, model_name=model_name, finish_reason="stop", created=created)
 
@@ -202,31 +235,16 @@ def create_async_streaming_response(
         created = int(time.time())
         has_non_completion_chunks = False
         has_explicit_finish = False
-        async for chunk in result:
-            if isinstance(chunk, ChatCompletion):
-                yield _completion_to_sse(chunk)
-            elif _is_custom_event(chunk):
-                yield event_to_sse_msg(chunk.to_event_dict())
-            elif (reasoning_text := _extract_reasoning_text(chunk)) is not None:
-                yield _reasoning_chunk_to_sse(reasoning_text, resp_id, model_name, created=created)
-                has_non_completion_chunks = True
-            elif _has_tool_calls(chunk):
-                yield _tool_calls_chunk_to_sse(chunk, resp_id, model_name, created=created)
-                has_non_completion_chunks = True
-                if _get_finish_reason(chunk) is not None:
-                    has_explicit_finish = True
-            else:
-                finish_reason = _get_finish_reason(chunk)
-                yield create_sse_data_msg(
-                    resp_id=resp_id,
-                    model_name=model_name,
-                    chunk_content=chunk_mapper(chunk),
-                    finish_reason=finish_reason,
-                    created=created,
-                )
-                has_non_completion_chunks = True
-                if finish_reason is not None:
-                    has_explicit_finish = True
+        try:
+            async for chunk in result:
+                msg, is_content, has_finish = _chunk_to_sse(chunk, resp_id, model_name, created, chunk_mapper)
+                yield msg
+                has_non_completion_chunks = has_non_completion_chunks or is_content
+                has_explicit_finish = has_explicit_finish or has_finish
+        except Exception:
+            logger.exception("Chat completion stream %s failed", resp_id)
+            yield create_sse_error_msg()
+            return
         if has_non_completion_chunks and not has_explicit_finish:
             yield create_sse_data_msg(resp_id=resp_id, model_name=model_name, finish_reason="stop", created=created)
 
@@ -249,6 +267,7 @@ __all__ = [
     "chat_completion_response",
     "create_async_streaming_response",
     "create_sse_data_msg",
+    "create_sse_error_msg",
     "create_sync_streaming_response",
     "default_chunk_mapper",
     "event_to_sse_msg",

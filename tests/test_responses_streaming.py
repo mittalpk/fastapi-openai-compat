@@ -1,6 +1,7 @@
 import asyncio
 import json
 from collections.abc import AsyncGenerator
+from dataclasses import dataclass
 
 import pytest
 
@@ -762,3 +763,82 @@ class TestResponseStreamingReasoning:
         assert output[0]["summary"][0]["text"] == "analyzing the problem"
         assert output[1]["type"] == "message"
         assert output[1]["content"][0]["text"] == "here is the answer"
+
+
+_INTERNAL_DETAIL = "db password is hunter2"
+
+
+def _failing_text_stream():
+    yield "partial "
+    raise RuntimeError(_INTERNAL_DETAIL)
+
+
+async def _failing_text_stream_async():
+    yield "partial "
+    raise RuntimeError(_INTERNAL_DETAIL)
+
+
+@pytest.mark.unit
+class TestResponsesStreamingFailure:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("use_async", [False, True])
+    async def test_mid_stream_error_ends_with_response_failed(self, use_async, caplog):
+        from openai.types.responses import ResponseFailedEvent
+
+        if use_async:
+            response = create_async_responses_streaming_response(_failing_text_stream_async(), "resp_1", "m")
+        else:
+            response = create_responses_streaming_response(_failing_text_stream(), "resp_1", "m")
+
+        raw = await _collect_events(response)
+        events = [_parse_sse_event(e) for e in raw]
+        names = [name for name, _ in events]
+
+        assert names == [
+            "response.created",
+            "response.in_progress",
+            "response.output_item.added",
+            "response.content_part.added",
+            "response.output_text.delta",
+            "response.failed",
+        ]
+        failed = ResponseFailedEvent.model_validate(events[-1][1])
+        # Monotonic: the events before it are numbered 0..4.
+        assert failed.sequence_number == 5
+        assert failed.response.status == "failed"
+        assert failed.response.error is not None
+        assert failed.response.error.code == "server_error"
+        assert failed.response.error.message == "The server had an error while processing your request."
+        # The unfinished message is reported as incomplete, not completed.
+        assert [item.status for item in failed.response.output] == ["incomplete"]
+        assert "hunter2" not in "".join(raw)
+        assert "RuntimeError" not in "".join(raw)
+        assert "hunter2" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_items_finished_before_the_error_stay_completed(self):
+        from openai.types.responses import ResponseFailedEvent
+
+        @dataclass
+        class Reasoning:
+            reasoning_text: str
+
+        @dataclass
+        class Chunk:
+            content: str = ""
+            reasoning: Reasoning | None = None
+
+        def stream():
+            yield Chunk(reasoning=Reasoning("thinking"))
+            yield Chunk(content="partial ")
+            raise RuntimeError(_INTERNAL_DETAIL)
+
+        raw = await _collect_events(create_responses_streaming_response(stream(), "r", "m"))
+        events = [_parse_sse_event(e) for e in raw]
+        failed = ResponseFailedEvent.model_validate(events[-1][1])
+
+        assert [(item.type, item.status) for item in failed.response.output] == [
+            ("reasoning", "completed"),
+            ("message", "incomplete"),
+        ]
+        assert failed.sequence_number == len(events) - 1
