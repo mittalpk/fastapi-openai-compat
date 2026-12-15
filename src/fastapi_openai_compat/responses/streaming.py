@@ -5,6 +5,7 @@ import logging
 import time
 import uuid
 from collections.abc import AsyncGenerator, Generator
+from dataclasses import dataclass, field
 from typing import Any
 
 from fastapi.responses import StreamingResponse
@@ -46,14 +47,28 @@ def response_from_text(text: str, resp_id: str, model_name: str) -> Response:
     )
 
 
+def _response_payload(response: Response) -> dict[str, Any]:
+    """
+    Dump a ``Response`` for a lifecycle event.
+
+    The fields the OpenAI ``Response`` schema requires but this package's
+    ``Response`` model does not carry are filled with their defaults, so the
+    payload validates as the OpenAI SDK's ``Response``.
+    """
+    return {"parallel_tool_calls": True, "tool_choice": "auto", "tools": [], **response.model_dump()}
+
+
 def create_response_created_event(response: Response) -> str:
-    return format_named_sse_event("response.created", {"type": "response.created", "response": response.model_dump()})
+    return format_named_sse_event(
+        "response.created",
+        {"type": "response.created", "response": _response_payload(response)},
+    )
 
 
 def create_response_in_progress_event(response: Response) -> str:
     return format_named_sse_event(
         "response.in_progress",
-        {"type": "response.in_progress", "response": response.model_dump()},
+        {"type": "response.in_progress", "response": _response_payload(response)},
     )
 
 
@@ -91,6 +106,7 @@ def create_output_text_delta_event(item_id: str, output_index: int, content_inde
             "output_index": output_index,
             "content_index": content_index,
             "delta": delta,
+            "logprobs": [],
         },
     )
 
@@ -104,6 +120,7 @@ def create_output_text_done_event(item_id: str, output_index: int, content_index
             "output_index": output_index,
             "content_index": content_index,
             "text": text,
+            "logprobs": [],
         },
     )
 
@@ -120,16 +137,18 @@ def create_function_call_arguments_delta_event(item_id: str, output_index: int, 
     )
 
 
-def create_function_call_arguments_done_event(item_id: str, output_index: int, arguments: str) -> str:
-    return format_named_sse_event(
-        "response.function_call_arguments.done",
-        {
-            "type": "response.function_call_arguments.done",
-            "item_id": item_id,
-            "output_index": output_index,
-            "arguments": arguments,
-        },
-    )
+def create_function_call_arguments_done_event(
+    item_id: str, output_index: int, arguments: str, name: str | None = None
+) -> str:
+    payload: dict[str, Any] = {
+        "type": "response.function_call_arguments.done",
+        "item_id": item_id,
+        "output_index": output_index,
+        "arguments": arguments,
+    }
+    if name is not None:
+        payload["name"] = name
+    return format_named_sse_event("response.function_call_arguments.done", payload)
 
 
 def create_reasoning_summary_part_added_event(
@@ -226,23 +245,68 @@ def create_output_item_done_event(output_index: int, item: dict[str, Any]) -> st
 def create_response_completed_event(response: Response) -> str:
     return format_named_sse_event(
         "response.completed",
-        {"type": "response.completed", "response": response.model_dump()},
+        {"type": "response.completed", "response": _response_payload(response)},
     )
 
 
 def create_response_failed_event(response: Response, sequence_number: int) -> str:
-    """
-    Format a ``response.failed`` event.
-
-    The fields the OpenAI ``Response`` schema requires but this package's
-    ``Response`` model does not carry are filled with their defaults, so the
-    payload validates as an OpenAI SDK ``ResponseFailedEvent``.
-    """
-    payload = {"parallel_tool_calls": True, "tool_choice": "auto", "tools": [], **response.model_dump()}
+    """Format a ``response.failed`` event."""
     return format_named_sse_event(
         "response.failed",
-        {"type": "response.failed", "sequence_number": sequence_number, "response": payload},
+        {"type": "response.failed", "sequence_number": sequence_number, "response": _response_payload(response)},
     )
+
+
+def _with_sequence_number(event: str, sequence_number: int) -> str:
+    """Add ``sequence_number`` to an event built by :func:`format_named_sse_event`."""
+    header, _, data = event.partition("\ndata: ")
+    payload = json.loads(data)
+    payload.setdefault("sequence_number", sequence_number)
+    return format_named_sse_event(header.removeprefix("event: "), payload)
+
+
+# ---------------------------------------------------------------------------
+# Output items
+# ---------------------------------------------------------------------------
+
+
+def _reasoning_item(item_id: str, text: str, status: str) -> dict[str, Any]:
+    return {"id": item_id, "type": "reasoning", "status": status, "summary": [{"type": "summary_text", "text": text}]}
+
+
+def _message_item(item_id: str, text: str, status: str) -> dict[str, Any]:
+    return {
+        "id": item_id,
+        "type": "message",
+        "status": status,
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": text, "annotations": []}],
+    }
+
+
+def _function_call_item(item_id: str, call_id: str, name: str, arguments: str, status: str) -> dict[str, Any]:
+    return {
+        "id": item_id,
+        "type": "function_call",
+        "status": status,
+        "call_id": call_id,
+        "name": name,
+        "arguments": arguments,
+    }
+
+
+@dataclass
+class _OpenFunctionCall:
+    item_id: str
+    call_id: str
+    name: str
+    output_index: int
+    tool_index: int | None
+    arg_chunks: list[str] = field(default_factory=list)
+
+    @property
+    def arguments(self) -> str:
+        return "".join(self.arg_chunks)
 
 
 # ---------------------------------------------------------------------------
@@ -273,24 +337,29 @@ class _ResponseStreamState:
             output=[],
         )
 
-        self._output_index = 0
+        self._next_output_index = 0
         self._content_index = 0
         self._text_item_id: str | None = None
+        self._text_output_index = 0
         self._text_parts: list[str] = []
         self._reasoning_item_id: str | None = None
+        self._reasoning_output_index = 0
         self._reasoning_parts: list[str] = []
-        self._fc_item_id: str | None = None
-        self._fc_call_id: str | None = None
-        self._fc_name: str | None = None
-        self._fc_arg_chunks: list[str] = []
+        # Function calls stay open until the model moves on to text or
+        # reasoning, or the stream ends: a chunk can carry several calls whose
+        # arguments are still arriving, so a new call does not finish the last.
+        self._open_calls: list[_OpenFunctionCall] = []
         self._final_output: list[dict[str, Any]] = []
-        self._events_emitted = 0
+        self._sequence_number = 0
         self.done = False
 
-    def count(self, events: list[str]) -> list[str]:
-        """Record how many events have been sent, for the failure event's ``sequence_number``."""
-        self._events_emitted += len(events)
-        return events
+    def number(self, events: list[str]) -> list[str]:
+        """Give each event the next ``sequence_number``, in the order they are sent."""
+        numbered = []
+        for event in events:
+            numbered.append(_with_sequence_number(event, self._sequence_number))
+            self._sequence_number += 1
+        return numbered
 
     def start(self) -> list[str]:
         """Emit ``response.created`` and ``response.in_progress``."""
@@ -314,31 +383,35 @@ class _ResponseStreamState:
         if reasoning_text is not None:
             events: list[str] = []
             events.extend(self._finalize_text())
-            events.extend(self._finalize_function_call())
+            events.extend(self._finalize_function_calls())
             item_id, init_events = self._ensure_reasoning_item()
             events.extend(init_events)
             self._reasoning_parts.append(reasoning_text)
-            events.append(create_reasoning_summary_text_delta_event(item_id, self._output_index, 0, reasoning_text))
+            events.append(
+                create_reasoning_summary_text_delta_event(item_id, self._reasoning_output_index, 0, reasoning_text)
+            )
             return events
 
         fc_deltas = self._extract_function_call_deltas(chunk)
         if fc_deltas is not None:
-            events: list[str] = []
-            for call_id, name, arguments in fc_deltas:
-                events.extend(self._handle_function_call_delta(call_id, name, arguments))
+            events = []
+            events.extend(self._finalize_reasoning())
+            events.extend(self._finalize_text())
+            for call_id, tool_index, name, arguments in fc_deltas:
+                events.extend(self._handle_function_call_delta(call_id, tool_index, name, arguments))
             return events
 
         text = self._text_from_chunk(chunk)
         if not text:
             return []
 
-        events: list[str] = []
+        events = []
         events.extend(self._finalize_reasoning())
-        events.extend(self._finalize_function_call())
+        events.extend(self._finalize_function_calls())
         item_id, init_events = self._ensure_text_item()
         events.extend(init_events)
         self._text_parts.append(text)
-        events.append(create_output_text_delta_event(item_id, self._output_index, self._content_index, text))
+        events.append(create_output_text_delta_event(item_id, self._text_output_index, self._content_index, text))
         return events
 
     def finalize(self) -> list[str]:
@@ -346,7 +419,7 @@ class _ResponseStreamState:
         events: list[str] = []
         events.extend(self._finalize_reasoning())
         events.extend(self._finalize_text())
-        events.extend(self._finalize_function_call())
+        events.extend(self._finalize_function_calls())
         completed = Response(
             id=self._resp_id,
             object="response",
@@ -365,37 +438,17 @@ class _ResponseStreamState:
         Items still open are reported with status ``incomplete``; no ``.done``
         events are sent for them, since their output did not finish.
         """
-        output = list(self._final_output)
+        open_items: list[tuple[int, dict[str, Any]]] = []
         if self._reasoning_item_id is not None:
-            output.append(
-                {
-                    "id": self._reasoning_item_id,
-                    "type": "reasoning",
-                    "status": "incomplete",
-                    "summary": [{"type": "summary_text", "text": "".join(self._reasoning_parts)}],
-                }
-            )
+            item = _reasoning_item(self._reasoning_item_id, "".join(self._reasoning_parts), "incomplete")
+            open_items.append((self._reasoning_output_index, item))
         if self._text_item_id is not None:
-            output.append(
-                {
-                    "id": self._text_item_id,
-                    "type": "message",
-                    "status": "incomplete",
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": "".join(self._text_parts), "annotations": []}],
-                }
-            )
-        if self._fc_item_id is not None:
-            output.append(
-                {
-                    "id": self._fc_item_id,
-                    "type": "function_call",
-                    "status": "incomplete",
-                    "call_id": self._fc_call_id,
-                    "name": self._fc_name or "function",
-                    "arguments": "".join(self._fc_arg_chunks),
-                }
-            )
+            item = _message_item(self._text_item_id, "".join(self._text_parts), "incomplete")
+            open_items.append((self._text_output_index, item))
+        for call in self._open_calls:
+            item = _function_call_item(call.item_id, call.call_id, call.name, call.arguments, "incomplete")
+            open_items.append((call.output_index, item))
+        output = self._final_output + [item for _, item in sorted(open_items, key=lambda pair: pair[0])]
         failed = Response(
             id=self._resp_id,
             object="response",
@@ -406,9 +459,14 @@ class _ResponseStreamState:
             error={"code": "server_error", "message": STREAM_ERROR_MESSAGE},
         )
         self.done = True
-        return [create_response_failed_event(failed, sequence_number=self._events_emitted)]
+        return [create_response_failed_event(failed, sequence_number=self._sequence_number)]
 
     # -- private helpers ----------------------------------------------------
+
+    def _allocate_output_index(self) -> int:
+        index = self._next_output_index
+        self._next_output_index += 1
+        return index
 
     def _text_from_chunk(self, chunk: Any) -> str:
         if isinstance(chunk, str):
@@ -420,16 +478,17 @@ class _ResponseStreamState:
         mapped = self._chunk_mapper(chunk)
         return mapped if isinstance(mapped, str) else str(mapped)
 
-    def _extract_function_call_deltas(self, chunk: Any) -> list[tuple[str, str | None, Any]] | None:
+    def _extract_function_call_deltas(self, chunk: Any) -> list[tuple[str | None, int | None, str | None, Any]] | None:
         """
-        Normalize both chunk formats into ``[(call_id, name, arguments), ...]``.
+        Normalize both chunk formats into ``[(call_id, tool_index, name, arguments), ...]``.
 
         Recognises two shapes:
         * **Explicit attributes** -- ``function_call_id``, ``function_call_name``,
           ``function_call_arguments`` (one delta per chunk).
         * **tool_calls list** -- ``chunk.tool_calls``, each entry carrying
-          ``.id``, ``.tool_name`` / ``.name``, ``.arguments`` (Haystack
-          ``StreamingChunk`` / ``ToolCallDelta`` style).
+          ``.id``, ``.index``, ``.tool_name`` / ``.name``, ``.arguments``
+          (Haystack ``StreamingChunk`` / ``ToolCallDelta`` style). A delta
+          without an ``id`` continues an open call.
 
         Returns ``None`` when the chunk is neither format.
         """
@@ -439,45 +498,71 @@ class _ResponseStreamState:
             and hasattr(chunk, "function_call_arguments")
         ):
             name = chunk.function_call_name if hasattr(chunk, "function_call_name") else None
-            return [(str(chunk.function_call_id), name, chunk.function_call_arguments)]
+            return [(str(chunk.function_call_id), None, name, chunk.function_call_arguments)]
 
         tool_calls = getattr(chunk, "tool_calls", None)
         if tool_calls:
-            deltas: list[tuple[str, str | None, Any]] = []
+            deltas: list[tuple[str | None, int | None, str | None, Any]] = []
             for tc in tool_calls:
                 call_id = getattr(tc, "id", None)
-                if call_id is None:
-                    call_id = self._fc_call_id or f"call_{uuid.uuid4().hex}"
+                tool_index = getattr(tc, "index", None)
                 tc_name = getattr(tc, "tool_name", None) or getattr(tc, "name", None)
-                deltas.append((str(call_id), tc_name, getattr(tc, "arguments", None)))
+                deltas.append(
+                    (
+                        None if call_id is None else str(call_id),
+                        tool_index if isinstance(tool_index, int) else None,
+                        tc_name,
+                        getattr(tc, "arguments", None),
+                    )
+                )
             return deltas
 
         return None
 
-    def _handle_function_call_delta(self, call_id: str, name: str | None, arguments: Any) -> list[str]:
+    def _find_open_call(self, call_id: str | None, tool_index: int | None) -> _OpenFunctionCall | None:
+        if call_id is not None:
+            return next((call for call in self._open_calls if call.call_id == call_id), None)
+        # A delta without an id continues the latest open call with its index,
+        # or the latest open call when the chunk format carries no index.
+        for call in reversed(self._open_calls):
+            if tool_index is None or call.tool_index == tool_index:
+                return call
+        return self._open_calls[-1] if self._open_calls else None
+
+    def _handle_function_call_delta(
+        self, call_id: str | None, tool_index: int | None, name: str | None, arguments: Any
+    ) -> list[str]:
         events: list[str] = []
-        events.extend(self._finalize_reasoning())
-        events.extend(self._finalize_text())
+        call = self._find_open_call(call_id, tool_index)
+        if call is None:
+            call = _OpenFunctionCall(
+                item_id=f"fc_{uuid.uuid4().hex}",
+                call_id=call_id or f"call_{uuid.uuid4().hex}",
+                name=name or "function",
+                output_index=self._allocate_output_index(),
+                tool_index=tool_index,
+            )
+            self._open_calls.append(call)
+            events.append(
+                create_output_item_added_event(
+                    call.output_index,
+                    _function_call_item(call.item_id, call.call_id, call.name, "", "in_progress"),
+                )
+            )
+        elif name is not None:
+            call.name = name
 
         arguments_delta = "" if arguments is None else str(arguments)
-
-        if self._fc_item_id is not None and self._fc_call_id != call_id:
-            events.extend(self._finalize_function_call())
-
-        fc_item_id, init_events = self._ensure_function_call_item(call_id, name)
-        events.extend(init_events)
-        if name is not None:
-            self._fc_name = name
-
         if arguments_delta:
-            self._fc_arg_chunks.append(arguments_delta)
-            events.append(create_function_call_arguments_delta_event(fc_item_id, self._output_index, arguments_delta))
+            call.arg_chunks.append(arguments_delta)
+            events.append(create_function_call_arguments_delta_event(call.item_id, call.output_index, arguments_delta))
         return events
 
     def _ensure_reasoning_item(self) -> tuple[str, list[str]]:
         if self._reasoning_item_id is not None:
             return self._reasoning_item_id, []
         self._reasoning_item_id = f"rs_{uuid.uuid4().hex}"
+        self._reasoning_output_index = self._allocate_output_index()
         in_progress_item = {
             "id": self._reasoning_item_id,
             "type": "reasoning",
@@ -486,36 +571,33 @@ class _ResponseStreamState:
         }
         part_template = {"type": "summary_text", "text": ""}
         return self._reasoning_item_id, [
-            create_output_item_added_event(self._output_index, in_progress_item),
-            create_reasoning_summary_part_added_event(self._reasoning_item_id, self._output_index, 0, part_template),
+            create_output_item_added_event(self._reasoning_output_index, in_progress_item),
+            create_reasoning_summary_part_added_event(
+                self._reasoning_item_id, self._reasoning_output_index, 0, part_template
+            ),
         ]
 
     def _finalize_reasoning(self) -> list[str]:
         if self._reasoning_item_id is None:
             return []
         full_text = "".join(self._reasoning_parts)
-        final_part = {"type": "summary_text", "text": full_text}
-        final_item = {
-            "id": self._reasoning_item_id,
-            "type": "reasoning",
-            "status": "completed",
-            "summary": [final_part],
-        }
+        final_item = _reasoning_item(self._reasoning_item_id, full_text, "completed")
         self._final_output.append(final_item)
+        index = self._reasoning_output_index
         events = [
-            create_reasoning_summary_text_done_event(self._reasoning_item_id, self._output_index, 0, full_text),
-            create_reasoning_summary_part_done_event(self._reasoning_item_id, self._output_index, 0, final_part),
-            create_output_item_done_event(self._output_index, final_item),
+            create_reasoning_summary_text_done_event(self._reasoning_item_id, index, 0, full_text),
+            create_reasoning_summary_part_done_event(self._reasoning_item_id, index, 0, final_item["summary"][0]),
+            create_output_item_done_event(index, final_item),
         ]
         self._reasoning_item_id = None
         self._reasoning_parts = []
-        self._output_index += 1
         return events
 
     def _ensure_text_item(self) -> tuple[str, list[str]]:
         if self._text_item_id is not None:
             return self._text_item_id, []
         self._text_item_id = f"msg_{uuid.uuid4().hex}"
+        self._text_output_index = self._allocate_output_index()
         in_progress_item = {
             "id": self._text_item_id,
             "type": "message",
@@ -525,72 +607,38 @@ class _ResponseStreamState:
         }
         part_template = {"type": "output_text", "text": "", "annotations": []}
         return self._text_item_id, [
-            create_output_item_added_event(self._output_index, in_progress_item),
-            create_content_part_added_event(self._text_item_id, self._output_index, self._content_index, part_template),
+            create_output_item_added_event(self._text_output_index, in_progress_item),
+            create_content_part_added_event(
+                self._text_item_id, self._text_output_index, self._content_index, part_template
+            ),
         ]
 
     def _finalize_text(self) -> list[str]:
         if self._text_item_id is None:
             return []
         full_text = "".join(self._text_parts)
-        final_part = {"type": "output_text", "text": full_text, "annotations": []}
-        final_item = {
-            "id": self._text_item_id,
-            "type": "message",
-            "status": "completed",
-            "role": "assistant",
-            "content": [final_part],
-        }
+        final_item = _message_item(self._text_item_id, full_text, "completed")
         self._final_output.append(final_item)
+        index = self._text_output_index
         events = [
-            create_output_text_done_event(self._text_item_id, self._output_index, self._content_index, full_text),
-            create_content_part_done_event(self._text_item_id, self._output_index, self._content_index, final_part),
-            create_output_item_done_event(self._output_index, final_item),
+            create_output_text_done_event(self._text_item_id, index, self._content_index, full_text),
+            create_content_part_done_event(self._text_item_id, index, self._content_index, final_item["content"][0]),
+            create_output_item_done_event(index, final_item),
         ]
         self._text_item_id = None
         self._text_parts = []
-        self._output_index += 1
         return events
 
-    def _ensure_function_call_item(self, call_id: str, name: str | None) -> tuple[str, list[str]]:
-        if self._fc_item_id is not None:
-            return self._fc_item_id, []
-        self._fc_item_id = f"fc_{uuid.uuid4().hex}"
-        self._fc_call_id = call_id
-        self._fc_name = name or "function"
-        self._fc_arg_chunks = []
-        in_progress_item = {
-            "id": self._fc_item_id,
-            "type": "function_call",
-            "status": "in_progress",
-            "call_id": self._fc_call_id,
-            "name": self._fc_name,
-            "arguments": "",
-        }
-        return self._fc_item_id, [create_output_item_added_event(self._output_index, in_progress_item)]
-
-    def _finalize_function_call(self) -> list[str]:
-        if self._fc_item_id is None:
-            return []
-        full_arguments = "".join(self._fc_arg_chunks)
-        final_item = {
-            "id": self._fc_item_id,
-            "type": "function_call",
-            "status": "completed",
-            "call_id": self._fc_call_id,
-            "name": self._fc_name or "function",
-            "arguments": full_arguments,
-        }
-        self._final_output.append(final_item)
-        events = [
-            create_function_call_arguments_done_event(self._fc_item_id, self._output_index, full_arguments),
-            create_output_item_done_event(self._output_index, final_item),
-        ]
-        self._fc_item_id = None
-        self._fc_call_id = None
-        self._fc_name = None
-        self._fc_arg_chunks = []
-        self._output_index += 1
+    def _finalize_function_calls(self) -> list[str]:
+        events: list[str] = []
+        for call in self._open_calls:
+            final_item = _function_call_item(call.item_id, call.call_id, call.name, call.arguments, "completed")
+            self._final_output.append(final_item)
+            events.append(
+                create_function_call_arguments_done_event(call.item_id, call.output_index, call.arguments, call.name)
+            )
+            events.append(create_output_item_done_event(call.output_index, final_item))
+        self._open_calls = []
         return events
 
 
@@ -609,17 +657,17 @@ def create_responses_streaming_response(
 
     def stream_events() -> Generator[str, None, None]:
         state = _ResponseStreamState(resp_id, model_name, chunk_mapper)
-        yield from state.count(state.start())
+        yield from state.number(state.start())
         try:
             for chunk in result:
-                yield from state.count(state.process_chunk(chunk))
+                yield from state.number(state.process_chunk(chunk))
                 if state.done:
                     return
         except Exception:
             logger.exception("Responses stream %s failed", resp_id)
             yield from state.fail()
             return
-        yield from state.finalize()
+        yield from state.number(state.finalize())
 
     return StreamingResponse(stream_events(), media_type="text/event-stream")
 
@@ -634,11 +682,11 @@ def create_async_responses_streaming_response(
 
     async def stream_events_async() -> AsyncGenerator[str, None]:
         state = _ResponseStreamState(resp_id, model_name, chunk_mapper)
-        for event in state.count(state.start()):
+        for event in state.number(state.start()):
             yield event
         try:
             async for chunk in result:
-                for event in state.count(state.process_chunk(chunk)):
+                for event in state.number(state.process_chunk(chunk)):
                     yield event
                 if state.done:
                     return
@@ -647,7 +695,7 @@ def create_async_responses_streaming_response(
             for event in state.fail():
                 yield event
             return
-        for event in state.finalize():
+        for event in state.number(state.finalize()):
             yield event
 
     return StreamingResponse(stream_events_async(), media_type="text/event-stream")

@@ -381,3 +381,37 @@ def test_openai_responses_non_streaming_reasoning_item():
             assert response.output[1].content[0].text == "answer"
 
     asyncio.run(_run())
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("fail", [False, True])
+def test_openai_responses_streaming_reads_the_whole_stream(fail):
+    """The SDK reads every event of a stream, including one that fails mid-way."""
+
+    def run_response(_model, _input_items, _body):
+        def _gen() -> Generator[str, None, None]:
+            yield "Hello "
+            if fail:
+                msg = "internal detail"
+                raise RuntimeError(msg)
+            yield "world"
+
+        return _gen()
+
+    async def _run() -> None:
+        async with _openai_client_for(run_response) as (client, _):
+            stream = await client.responses.create(model="test-model", input="Hello", stream=True)
+            events = [event async for event in stream]
+
+            assert [event.sequence_number for event in events] == list(range(len(events)))
+            assert events[0].type == "response.created"
+            last = events[-1]
+            if fail:
+                assert last.type == "response.failed"
+                assert last.response.output[0].status == "incomplete"
+                assert last.response.output[0].content[0].text == "Hello "
+            else:
+                assert last.type == "response.completed"
+                assert last.response.output[0].content[0].text == "Hello world"
+
+    asyncio.run(_run())

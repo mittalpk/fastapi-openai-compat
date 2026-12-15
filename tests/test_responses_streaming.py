@@ -842,3 +842,117 @@ class TestResponsesStreamingFailure:
             ("message", "incomplete"),
         ]
         assert failed.sequence_number == len(events) - 1
+
+    @pytest.mark.asyncio
+    async def test_partial_tool_calls_in_one_chunk_stay_open_until_the_error(self):
+        from haystack.dataclasses import StreamingChunk
+        from haystack.dataclasses.streaming_chunk import ToolCallDelta
+        from openai.types.responses import ResponseFailedEvent
+
+        def stream():
+            yield StreamingChunk(
+                content="",
+                tool_calls=[
+                    ToolCallDelta(index=0, id="call_1", tool_name="lookup", arguments='{"q":'),
+                    ToolCallDelta(index=1, id="call_2", tool_name="weather", arguments='{"city":'),
+                ],
+                index=0,
+            )
+            raise RuntimeError(_INTERNAL_DETAIL)
+
+        raw = await _collect_events(create_responses_streaming_response(stream(), "r", "m"))
+        events = [_parse_sse_event(e) for e in raw]
+        names = [name for name, _ in events]
+
+        # Neither call finished, so neither gets a `.done` event.
+        assert "response.function_call_arguments.done" not in names
+        assert "response.output_item.done" not in names
+        failed = ResponseFailedEvent.model_validate(events[-1][1])
+        assert [(item.call_id, item.arguments, item.status) for item in failed.response.output] == [
+            ("call_1", '{"q":', "incomplete"),
+            ("call_2", '{"city":', "incomplete"),
+        ]
+
+    def test_tool_calls_in_one_chunk_are_finished_together(self):
+        from haystack.dataclasses import StreamingChunk
+        from haystack.dataclasses.streaming_chunk import ToolCallDelta
+
+        def stream():
+            yield StreamingChunk(
+                content="",
+                tool_calls=[
+                    ToolCallDelta(index=0, id="call_1", tool_name="lookup", arguments='{"q":'),
+                    ToolCallDelta(index=1, id="call_2", tool_name="weather", arguments='{"city":'),
+                ],
+                index=0,
+            )
+            yield StreamingChunk(
+                content="",
+                tool_calls=[
+                    ToolCallDelta(index=0, arguments='"books"}'),
+                    ToolCallDelta(index=1, arguments='"Rome"}'),
+                ],
+                index=0,
+            )
+
+        raw = asyncio.run(_collect_events(create_responses_streaming_response(stream(), "r", "m")))
+        events = [_parse_sse_event(e) for e in raw]
+        output = next(data for name, data in events if name == "response.completed")["response"]["output"]
+
+        assert [(item["call_id"], item["arguments"], item["status"]) for item in output] == [
+            ("call_1", '{"q":"books"}', "completed"),
+            ("call_2", '{"city":"Rome"}', "completed"),
+        ]
+        done = [data for name, data in events if name == "response.function_call_arguments.done"]
+        assert [(d["output_index"], d["name"], d["arguments"]) for d in done] == [
+            (0, "lookup", '{"q":"books"}'),
+            (1, "weather", '{"city":"Rome"}'),
+        ]
+
+
+def _mixed_stream(fail: bool):
+    from haystack.dataclasses import StreamingChunk
+    from haystack.dataclasses.streaming_chunk import ToolCallDelta
+
+    @dataclass
+    class Reasoning:
+        reasoning_text: str
+
+    @dataclass
+    class Chunk:
+        content: str = ""
+        reasoning: Reasoning | None = None
+
+    yield Chunk(reasoning=Reasoning("thinking"))
+    yield "looking that up"
+    yield StreamingChunk(
+        content="",
+        tool_calls=[
+            ToolCallDelta(index=0, id="call_1", tool_name="lookup", arguments='{"q":'),
+            ToolCallDelta(index=1, id="call_2", tool_name="weather", arguments='{"city":'),
+        ],
+        index=0,
+    )
+    if fail:
+        raise RuntimeError(_INTERNAL_DETAIL)
+    yield StreamingChunk(
+        content="",
+        tool_calls=[ToolCallDelta(index=0, arguments='"books"}'), ToolCallDelta(index=1, arguments='"Rome"}')],
+        index=0,
+    )
+
+
+@pytest.mark.unit
+class TestResponsesStreamSdkValidation:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fail", [False, True])
+    async def test_every_event_validates_strictly_and_is_numbered_in_order(self, fail):
+        from openai.types.responses import ResponseStreamEvent
+        from pydantic import TypeAdapter
+
+        adapter = TypeAdapter(ResponseStreamEvent)
+        raw = await _collect_events(create_responses_streaming_response(_mixed_stream(fail), "r", "m"))
+        events = [adapter.validate_python(data, strict=True) for _, data in map(_parse_sse_event, raw)]
+
+        assert [event.sequence_number for event in events] == list(range(len(events)))
+        assert events[-1].type == ("response.failed" if fail else "response.completed")
